@@ -1,1 +1,1 @@
-[{"name":"1-start.jpg","query":"?shot=start&seed=1"},{"name":"2-race.jpg","query":"?shot=race&seed=1"},{"name":"3-battle.jpg","query":"?shot=battle&seed=1"},{"name":"4-finish.jpg","query":"?shot=finish&seed=1"}]
+[{"file":"1-start.jpg","url":"/?shot=start&seed=1"},{"file":"2-race.jpg","url":"/?shot=race&seed=1"},{"file":"3-battle.jpg","url":"/?shot=battle&seed=1"},{"file":"4-finish.jpg","url":"/?shot=finish&seed=1"}]

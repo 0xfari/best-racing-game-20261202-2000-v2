@@ -1,85 +1,78 @@
-// Race state v2: grid, countdown, laps, positions, timing, finish — and the
-// deterministic posed scenes the screenshots are taken from (?shot=...).
-// Six cars now: the player starts last (P6) in a 3x2 grid and fights through
-// five rivals — MARA, JUNO, VEX, plus newcomers ORIN (yellow) and KESTREL
-// (teal) — over 3 laps at sunset.
-import { clamp } from './util.js';
-import { createCar } from './car.js';
 import { pointAt } from './track.js';
+import { createCar } from './car.js';
 
 export const TOTAL_LAPS = 3;
 
 const ROSTER = [
-  { name: 'YOU', color: '#ff7a1a', accent: '#ffffff', isPlayer: true, lineOffset: 0, aiSkill: 1 },
-  { name: 'MARA', color: '#2f7fe0', accent: '#bfe0ff', lineOffset: -26, aiSkill: 0.985 },
-  { name: 'JUNO', color: '#37b24d', accent: '#c8f5cf', lineOffset: 26, aiSkill: 0.97 },
-  { name: 'VEX', color: '#9b59d0', accent: '#e6ccff', lineOffset: 0, aiSkill: 0.955 },
-  { name: 'ORIN', color: '#f5c542', accent: '#fff3c4', lineOffset: -13, aiSkill: 0.94 },
-  { name: 'KESTREL', color: '#22c8c8', accent: '#c8f7f7', lineOffset: 13, aiSkill: 0.925 },
+  { name: 'MARA', color: '#2f7fe0', accent: '#bcd8ff', skill: 0.985 },
+  { name: 'JUNO', color: '#37b24d', accent: '#c8f0cf', skill: 0.97 },
+  { name: 'VEX', color: '#9b59d0', accent: '#e3c8ff', skill: 0.955 },
+  { name: 'ORIN', color: '#f5c542', accent: '#fff3bf', skill: 0.94 },
+  { name: 'KESTREL', color: '#22c8c8', accent: '#c2f5f5', skill: 0.925 },
+  { name: 'YOU', color: '#ff7a1a', accent: '#ffd9b0', skill: 1.0 },
 ];
 
+const GRID_BACK = [70, 70, 140, 140, 210, 210];
+const GRID_SIDE = [-30, 30, -30, 30, -30, 30];
+
+function gridSpot(track, slot) {
+  const back = GRID_BACK[slot];
+  const side = GRID_SIDE[slot];
+  const d = (track.total - back + track.total) % track.total;
+  const p = pointAt(track, d);
+  return {
+    x: p.x + p.nx * side,
+    y: p.y + p.ny * side,
+    angle: p.angle,
+    progress: d,
+    raceDist: -back,
+  };
+}
+
 export function createRace(track) {
-  const cars = [];
-  // 3x2 grid behind the start line, player at the very back — the race is a
-  // fight through the field, not a procession from pole.
-  const slots = [
-    { back: 70, side: -30 },
-    { back: 70, side: 30 },
-    { back: 140, side: -30 },
-    { back: 140, side: 30 },
-    { back: 210, side: -30 },
-    { back: 210, side: 30 },
-  ];
-  // Grid order: MARA, JUNO, VEX, ORIN, KESTREL, YOU (player last).
-  const order = [1, 2, 3, 4, 5, 0];
-  for (let s = 0; s < 6; s++) {
-    const spec = ROSTER[order[s]];
-    const slot = slots[s];
-    const p = pointAt(track, -slot.back);
-    const nx = -Math.sin(p.angle);
-    const ny = Math.cos(p.angle);
-    cars.push(createCar({
-      ...spec,
-      x: p.x + nx * slot.side,
-      y: p.y + ny * slot.side,
-      angle: p.angle,
-      progress: -slot.back,
-      hint: p.index,
-      lapStart: 0,
-    }));
-  }
+  const cars = ROSTER.map((r, i) => {
+    const spot = gridSpot(track, i);
+    return createCar({
+      name: r.name,
+      color: r.color,
+      accent: r.accent,
+      isPlayer: r.name === 'YOU',
+      x: spot.x,
+      y: spot.y,
+      angle: spot.angle,
+      lineOffset: GRID_SIDE[i],
+      aiSkill: r.skill,
+      progress: spot.progress,
+      raceDist: spot.raceDist,
+    });
+  });
+  const player = cars.find((c) => c.isPlayer);
   return {
     track,
     cars,
-    player: cars[5],
-    state: 'title', // title | countdown | racing | finished
-    countdownT: 0,
+    player,
+    state: 'title',
+    countdown: 0,
     raceTime: 0,
-    lapStart: 0,
-    lastLapMs: 0,
     message: '',
     messageT: 0,
-    finishShown: false,
-    frozen: false,
-    shotName: null,
-    panD: 0, // intro camera pan: distance along the track on the title screen
-    panPoint: null,
+    results: [],
   };
 }
 
 export function startCountdown(race) {
   race.state = 'countdown';
-  race.countdownT = 3.4;
+  race.countdown = 3.4;
   race.raceTime = 0;
-  race.lapStart = 0;
-  for (const c of race.cars) {
-    c.progress = c.progress; // keep grid offsets
-    c.lap = 1;
-    c.finished = false;
-    c.finishTime = Infinity;
-    c.bestLap = Infinity;
-    c.vx = 0;
-    c.vy = 0;
+  race.message = '';
+  race.messageT = 0;
+  for (const car of race.cars) {
+    car.lap = 1;
+    car.lapStart = 0;
+    car.finished = false;
+    car.finishTime = null;
+    car.lastLapTime = null;
+    car.bestLap = null;
   }
 }
 
@@ -88,14 +81,15 @@ export function showMessage(race, text, seconds) {
   race.messageT = seconds;
 }
 
-// Rank key: finished cars by finish time, the rest by progress.
+function wrapDelta(delta, total) {
+  let v = delta;
+  while (v > total / 2) v -= total;
+  while (v < -total / 2) v += total;
+  return v;
+}
+
 export function positions(race) {
-  const ranked = [...race.cars].sort((a, b) => {
-    const ka = a.finished ? 1e12 - a.finishTime : a.progress;
-    const kb = b.finished ? 1e12 - b.finishTime : b.progress;
-    return kb - ka;
-  });
-  return ranked;
+  return [...race.cars].sort((a, b) => b.raceDist - a.raceDist);
 }
 
 export function playerPosition(race) {
@@ -103,143 +97,199 @@ export function playerPosition(race) {
 }
 
 export function updateRace(race, dt) {
-  if (race.messageT > 0) race.messageT -= dt;
+  if (race.messageT > 0) {
+    race.messageT -= dt;
+    if (race.messageT <= 0) race.message = '';
+  }
   if (race.state === 'countdown') {
-    race.countdownT -= dt;
-    if (race.countdownT <= 0) {
+    race.countdown -= dt;
+    if (race.countdown <= 0) {
       race.state = 'racing';
       race.raceTime = 0;
-      race.lapStart = 0;
-      showMessage(race, 'GO!', 0.9);
+      showMessage(race, 'GO!', 1.0);
     }
     return;
   }
   if (race.state !== 'racing' && race.state !== 'finished') return;
+
   race.raceTime += dt;
+
   const total = race.track.total;
   for (const car of race.cars) {
-    const lapNow = Math.floor(car.progress / total) + 1;
-    if (!car.finished && lapNow > car.lap) {
-      const lapMs = (race.raceTime - car.lapStart) * 1000;
-      car.lastLapTime = lapMs;
-      if (lapMs < car.bestLap) car.bestLap = lapMs;
-      car.lap = lapNow;
-      car.lapStart = race.raceTime;
-      if (car.isPlayer) {
-        if (lapNow === TOTAL_LAPS) showMessage(race, 'FINAL LAP', 2.2);
-        else if (lapNow <= TOTAL_LAPS) showMessage(race, `LAP ${lapNow}/${TOTAL_LAPS}`, 1.4);
+    if (car.finished) continue;
+    const delta = wrapDelta(car.progress - car.prevProgress, total);
+    car.raceDist += delta;
+    car.prevProgress = car.progress;
+    const lap = Math.max(1, Math.floor(car.raceDist / total) + 1);
+    if (lap !== car.lap) {
+      if (car.isPlayer && race.state === 'racing') {
+        const lapTime = race.raceTime - car.lapStart;
+        car.lastLapTime = lapTime;
+        if (car.bestLap === null || lapTime < car.bestLap) car.bestLap = lapTime;
+        car.lapStart = race.raceTime;
+        if (lap === TOTAL_LAPS) showMessage(race, 'FINAL LAP', 2.0);
+        else if (lap <= TOTAL_LAPS) showMessage(race, 'LAP ' + lap + '/' + TOTAL_LAPS, 2.0);
       }
+      car.lap = lap;
     }
-    if (!car.finished && car.progress >= TOTAL_LAPS * total) {
+    if (car.raceDist >= TOTAL_LAPS * total) {
       car.finished = true;
       car.finishTime = race.raceTime;
-      if (car.isPlayer) {
+      car.raceDist = TOTAL_LAPS * total + 100000 - car.finishTime * 100;
+      race.results.push(car);
+      if (car.isPlayer && race.state === 'racing') {
         race.state = 'finished';
-        race.finishShown = true;
       }
     }
   }
 }
 
-// ---- Posed screenshot scenes (deterministic, no input needed) ----
-// Each scene sets the cars, the clock and the overlay so one render frame
-// already shows the game at its best. The loop runs with dt = 0 afterwards.
+function placeOnTrack(race, car, frac, lateral, angleBoost) {
+  const total = race.track.total;
+  const d = frac * total;
+  const p = pointAt(race.track, d);
+  car.x = p.x + p.nx * lateral;
+  car.y = p.y + p.ny * lateral;
+  car.angle = p.angle + (angleBoost || 0);
+  car.progress = d;
+  car.prevProgress = d;
+  car.hint = 0;
+  car.vx = 0;
+  car.vy = 0;
+  car.drifting = false;
+  car.offTrack = false;
+  car.boostT = 0;
+}
+
 export function poseShot(race, name) {
-  const track = race.track;
-  const total = track.total;
-  race.shotName = name;
-  race.frozen = true;
-  const place = (car, dist, side, speed, angleOff = 0) => {
-    const p = pointAt(track, dist);
-    const nx = -Math.sin(p.angle);
-    const ny = Math.cos(p.angle);
-    car.x = p.x + nx * side;
-    car.y = p.y + ny * side;
-    car.angle = p.angle + angleOff;
-    car.progress = dist;
-    car.hint = p.index;
-    car.vx = Math.cos(car.angle) * speed;
-    car.vy = Math.sin(car.angle) * speed;
-    car.lateral = side;
-    car.offTrack = Math.abs(side) > 50;
-    car.drifting = false;
-    car.speedKmh = Math.abs(speed) * 0.32;
-    car._lastAlong = p.index >= 0 ? track.dist[p.index] : 0;
-  };
-  const you = race.player;
-  const mara = race.cars[0];
-  const juno = race.cars[1];
-  const vex = race.cars[2];
-  const orin = race.cars[3];
-  const kestrel = race.cars[4];
-  const allSix = [you, mara, juno, vex, orin, kestrel];
+  const total = race.track.total;
   if (name === 'start') {
+    race.cars.forEach((car, i) => {
+      const spot = gridSpot(race.track, i);
+      car.x = spot.x;
+      car.y = spot.y;
+      car.angle = spot.angle;
+      car.progress = spot.progress;
+      car.prevProgress = spot.progress;
+      car.raceDist = spot.raceDist;
+      car.lap = 1;
+      car.finished = false;
+      car.finishTime = null;
+      car.lastLapTime = null;
+      car.bestLap = null;
+      car.lapStart = 0;
+      car.vx = 0;
+      car.vy = 0;
+      car.drifting = false;
+      car.speedKmh = 0;
+    });
     race.state = 'countdown';
-    race.countdownT = 1.05; // red light "1" showing
+    race.countdown = 1.0;
     race.raceTime = 0;
-    // Full 3x2 grid under the gantry, player last on the back row.
-    place(mara, -70, -30, 0);
-    place(juno, -70, 30, 0);
-    place(vex, -140, -30, 0);
-    place(orin, -140, 30, 0);
-    place(kestrel, -210, -30, 0);
-    place(you, -210, 30, 0);
-    for (const c of allSix) c.lap = 1;
-  } else if (name === 'race') {
+    race.message = '';
+    race.messageT = 0;
+    return;
+  }
+  if (name === 'race') {
     race.state = 'racing';
     race.raceTime = 68.4;
-    race.lapStart = 41.2;
-    for (const c of allSix) c.lap = 2;
-    you.bestLap = 41200;
-    // A six-car pack strung down the back straight, one of them on a boost pad.
-    place(you, total * 0.70, -8, 540);
-    you.boostT = 0.9; // caught the pad: boost glow + speed
-    place(mara, total * 0.70 + 95, 22, 545);
-    place(juno, total * 0.70 - 150, -30, 520);
-    place(vex, total * 0.70 + 260, 10, 530);
-    place(orin, total * 0.70 - 320, 28, 515);
-    place(kestrel, total * 0.70 + 430, -14, 535);
     race.message = '';
-  } else if (name === 'battle') {
+    race.messageT = 0;
+    const gaps = [0, -38, -72, -105, -140, -178];
+    const sides = [18, -22, 24, -14, 28, -26];
+    race.cars.forEach((car, i) => {
+      const frac = 0.44 + gaps[i] / total;
+      placeOnTrack(race, car, frac, sides[i], 0);
+      car.lap = 2;
+      car.raceDist = total + frac * total;
+      car.prevProgress = car.progress;
+      car.lapStart = 36.1;
+      car.lastLapTime = 32.3;
+      car.bestLap = 31.2;
+      car.speedKmh = 150 + (5 - i) * 12;
+    });
+    return;
+  }
+  if (name === 'battle') {
     race.state = 'racing';
     race.raceTime = 96.8;
-    race.lapStart = 55.1;
-    for (const c of allSix) c.lap = 2;
-    you.bestLap = 41200;
-    // Side by side through the hairpin, player drifting on the inside,
-    // sparks flying off the curb; the rest of the field right behind.
-    const d = total * 0.55;
-    place(you, d, -30, 430, 0.22);
-    you.drifting = true;
-    you.speedKmh = 138;
-    place(mara, d + 18, 24, 445, -0.05);
-    place(juno, d - 190, -10, 460);
-    place(vex, d + 320, 0, 470);
-    place(orin, d - 360, 26, 450);
-    place(kestrel, d - 540, -22, 440);
     race.message = '';
-  } else if (name === 'finish') {
-    race.state = 'finished';
-    race.raceTime = 132.847;
-    race.finishShown = true;
-    const finishers = [
-      [you, 132.847], [mara, 134.102], [juno, 135.94],
-      [vex, 137.455], [orin, 138.902], [kestrel, 140.311],
-    ];
-    for (const [c, t] of finishers) {
-      c.lap = 3;
-      c.finished = true;
-      c.finishTime = t;
-    }
-    you.bestLap = 40800;
-    you.lastLapTime = 41300;
-    place(you, TOTAL_LAPS * total + 60, -6, 560);
-    place(mara, TOTAL_LAPS * total - 240, 20, 540);
-    place(juno, TOTAL_LAPS * total - 520, -24, 520);
-    place(vex, TOTAL_LAPS * total - 800, 8, 510);
-    place(orin, TOTAL_LAPS * total - 1060, -18, 505);
-    place(kestrel, TOTAL_LAPS * total - 1300, 22, 500);
-    race.message = '';
+    race.messageT = 0;
+    const hairpin = 0.55;
+    const pNow = pointAt(race.track, hairpin * total);
+    const pAhead = pointAt(race.track, hairpin * total + 70);
+    let ix = Math.cos(pAhead.angle) - Math.cos(pNow.angle);
+    let iy = Math.sin(pAhead.angle) - Math.sin(pNow.angle);
+    const il = Math.hypot(ix, iy) || 1;
+    ix /= il;
+    iy /= il;
+    const order = ['MARA', 'JUNO', 'VEX', 'ORIN', 'KESTREL', 'YOU'];
+    const byName = {};
+    for (const car of race.cars) byName[car.name] = car;
+    const backMarks = [0, -46, -95, -150, -210, -260];
+    order.forEach((n, i) => {
+      const car = byName[n];
+      if (n === 'YOU') {
+        car.x = pNow.x + ix * 26;
+        car.y = pNow.y + iy * 26;
+        car.angle = pNow.angle + 0.38;
+        car.drifting = true;
+        car.steerVis = -0.8;
+        car.speedKmh = 186;
+      } else if (n === 'MARA') {
+        car.x = pNow.x - ix * 24;
+        car.y = pNow.y - iy * 24;
+        car.angle = pNow.angle - 0.1;
+        car.drifting = false;
+        car.speedKmh = 178;
+      } else {
+        const d = (hairpin * total + backMarks[i]) % total;
+        const pp = pointAt(race.track, d);
+        car.x = pp.x + pp.nx * (i % 2 === 0 ? 20 : -20);
+        car.y = pp.y + pp.ny * (i % 2 === 0 ? 20 : -20);
+        car.angle = pp.angle;
+        car.drifting = false;
+        car.speedKmh = 150 + i * 4;
+      }
+      car.progress = hairpin * total + (n === 'YOU' || n === 'MARA' ? 0 : backMarks[i]);
+      car.prevProgress = car.progress;
+      car.raceDist = total + car.progress;
+      car.lap = 2;
+      car.lapStart = 62.4;
+      car.lastLapTime = 31.8;
+      car.bestLap = 30.9;
+    });
+    return;
   }
-  return race;
+  if (name === 'finish') {
+    const finishOrder = [
+      ['YOU', 132.847],
+      ['MARA', 134.102],
+      ['JUNO', 135.94],
+      ['VEX', 137.455],
+      ['ORIN', 138.902],
+      ['KESTREL', 140.311],
+    ];
+    race.state = 'finished';
+    race.raceTime = 140.311;
+    race.message = '';
+    race.messageT = 0;
+    race.results = [];
+    const byName = {};
+    for (const car of race.cars) byName[car.name] = car;
+    finishOrder.forEach(([n, t], i) => {
+      const car = byName[n];
+      const past = 340 - i * 52;
+      placeOnTrack(race, car, past / total, i % 2 === 0 ? 16 : -18, 0);
+      car.lap = 3;
+      car.raceDist = TOTAL_LAPS * total + past;
+      car.prevProgress = car.progress;
+      car.finished = true;
+      car.finishTime = t;
+      car.bestLap = 30.9;
+      car.lastLapTime = 31.4;
+      car.speedKmh = 0;
+      race.results.push(car);
+    });
+  }
 }

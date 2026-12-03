@@ -1,151 +1,131 @@
-// Particles v2: skid marks that stay on the asphalt, tyre smoke, grass
-// dust, finish-line confetti, and orange sparks that fly when a car kisses
-// a curb at speed. Skid marks are capped so memory never grows.
-import { mulberry32 } from './util.js';
+import { clamp } from './util.js';
+
+const SKID_CAP = 320;
+const SMOKE_CAP = 90;
+const DUST_CAP = 60;
+const SPARK_CAP = 120;
+const CONFETTI_CAP = 140;
+
+const CONFETTI_COLORS = ['#ff7a1a', '#ffd23e', '#2f7fe0', '#37b24d', '#ff4d6d', '#22c8c8', '#ffffff'];
 
 export function createParticles() {
-  return {
-    skids: [], // {x, y, angle, len, alpha}
-    smoke: [], // {x, y, vx, vy, life, maxLife, size}
-    dust: [],
-    confetti: [], // {x, y, vx, vy, rot, vr, color, life}
-    sparks: [], // {x, y, vx, vy, life, maxLife}
-  };
+  return { skids: [], smoke: [], dust: [], sparks: [], confetti: [] };
 }
 
 export function addSkid(p, x, y, angle) {
-  p.skids.push({ x, y, angle, len: 26, alpha: 0.5 });
-  if (p.skids.length > 320) p.skids.splice(0, p.skids.length - 320);
+  p.skids.push({ x, y, angle, life: 1 });
+  if (p.skids.length > SKID_CAP) p.skids.shift();
 }
 
-export function addSmoke(p, x, y, vx, vy) {
-  if (p.smoke.length > 90) return;
-  p.smoke.push({ x, y, vx, vy, life: 0.7, maxLife: 0.7, size: 10 + Math.random() * 10 });
+export function addSmoke(p, x, y) {
+  p.smoke.push({ x, y, r: 6 + Math.random() * 6, life: 1, vy: -14 - Math.random() * 10 });
+  if (p.smoke.length > SMOKE_CAP) p.smoke.shift();
 }
 
-export function addDust(p, x, y, vx, vy) {
-  if (p.dust.length > 60) return;
-  p.dust.push({ x, y, vx, vy, life: 0.5, maxLife: 0.5, size: 6 + Math.random() * 8 });
+export function addDust(p, x, y) {
+  p.dust.push({ x, y, r: 5 + Math.random() * 7, life: 1 });
+  if (p.dust.length > DUST_CAP) p.dust.shift();
 }
 
-// Orange streaks: a car hitting a curb at speed throws a fan of sparks
-// backwards and outwards from the contact point.
-export function addSparks(p, x, y, count = 6) {
-  if (p.sparks.length > 120) return;
-  for (let i = 0; i < count; i++) {
-    const a = Math.random() * 6.2832;
-    const sp = 140 + Math.random() * 260;
+export function addSparks(p, x, y) {
+  for (let i = 0; i < 5; i++) {
     p.sparks.push({
-      x, y,
-      vx: Math.cos(a) * sp,
-      vy: Math.sin(a) * sp,
-      life: 0.28 + Math.random() * 0.22,
-      maxLife: 0.5,
+      x,
+      y,
+      vx: (Math.random() - 0.5) * 260,
+      vy: (Math.random() - 0.5) * 260 - 60,
+      life: 1,
     });
   }
-  if (p.sparks.length > 140) p.sparks.splice(0, p.sparks.length - 140);
+  if (p.sparks.length > SPARK_CAP) p.sparks.splice(0, p.sparks.length - SPARK_CAP);
 }
 
-export function burstConfetti(p, x, y, count = 160) {
-  const rng = mulberry32((Math.random() * 1e9) | 0);
-  const colors = ['#ffb020', '#ff5a3c', '#37b24d', '#2f7fe0', '#ffffff', '#ff7a1a'];
-  for (let i = 0; i < count; i++) {
+export function burstConfetti(p, x, y) {
+  for (let i = 0; i < 90; i++) {
     p.confetti.push({
-      x: x + (rng() - 0.5) * 500,
-      y: y - rng() * 260,
-      vx: (rng() - 0.5) * 90,
-      vy: 30 + rng() * 80,
-      rot: rng() * 6.28,
-      vr: (rng() - 0.5) * 9,
-      color: colors[(rng() * colors.length) | 0],
-      life: 2.6 + rng() * 1.4,
+      x: x + (Math.random() - 0.5) * 120,
+      y: y + (Math.random() - 0.5) * 80 - 40,
+      vx: (Math.random() - 0.5) * 90,
+      vy: 20 + Math.random() * 70,
+      rot: Math.random() * Math.PI * 2,
+      vr: (Math.random() - 0.5) * 6,
+      color: CONFETTI_COLORS[(Math.random() * CONFETTI_COLORS.length) | 0],
+      life: 1,
     });
   }
+  if (p.confetti.length > CONFETTI_CAP) p.confetti.splice(0, p.confetti.length - CONFETTI_CAP);
 }
 
 export function updateParticles(p, dt) {
+  for (const s of p.skids) s.life -= dt * 0.05;
+  p.skids = p.skids.filter((s) => s.life > 0);
   for (const s of p.smoke) {
-    s.life -= dt;
-    s.x += s.vx * dt;
+    s.life -= dt * 1.1;
     s.y += s.vy * dt;
-    s.size += 26 * dt;
+    s.r += 14 * dt;
   }
   p.smoke = p.smoke.filter((s) => s.life > 0);
   for (const s of p.dust) {
-    s.life -= dt;
-    s.x += s.vx * dt;
-    s.y += s.vy * dt;
-    s.size += 18 * dt;
+    s.life -= dt * 1.4;
+    s.r += 18 * dt;
   }
   p.dust = p.dust.filter((s) => s.life > 0);
   for (const s of p.sparks) {
-    s.life -= dt;
+    s.life -= dt * 2.2;
     s.x += s.vx * dt;
     s.y += s.vy * dt;
-    s.vx *= Math.exp(-3.2 * dt);
-    s.vy *= Math.exp(-3.2 * dt);
+    s.vy += 320 * dt;
   }
   p.sparks = p.sparks.filter((s) => s.life > 0);
-  for (const c of p.confetti) {
-    c.life -= dt;
-    c.x += c.vx * dt;
-    c.y += c.vy * dt;
-    c.vy += 26 * dt;
-    c.rot += c.vr * dt;
+  for (const s of p.confetti) {
+    s.life -= dt * 0.45;
+    s.x += s.vx * dt;
+    s.y += s.vy * dt;
+    s.rot += s.vr * dt;
+    s.vx *= 1 - 0.6 * dt;
   }
-  p.confetti = p.confetti.filter((c) => c.life > 0);
-  for (const s of p.skids) s.alpha = Math.max(0.18, s.alpha - dt * 0.008);
+  p.confetti = p.confetti.filter((s) => s.life > 0);
 }
 
-export function drawParticles(ctx, p, cam) {
-  // Skid marks.
+export function drawParticles(ctx, p) {
   ctx.save();
   ctx.lineCap = 'round';
   for (const s of p.skids) {
-    ctx.strokeStyle = `rgba(12,12,16,${s.alpha})`;
-    ctx.lineWidth = 7;
+    ctx.strokeStyle = 'rgba(12, 12, 16, ' + (0.5 * clamp(s.life, 0, 1)).toFixed(3) + ')';
+    ctx.lineWidth = 5;
     ctx.beginPath();
-    ctx.moveTo(s.x - Math.cos(s.angle) * s.len * 0.5, s.y - Math.sin(s.angle) * s.len * 0.5);
-    ctx.lineTo(s.x + Math.cos(s.angle) * s.len * 0.5, s.y + Math.sin(s.angle) * s.len * 0.5);
+    const dx = Math.cos(s.angle);
+    const dy = Math.sin(s.angle);
+    ctx.moveTo(s.x - dx * 13, s.y - dy * 13);
+    ctx.lineTo(s.x + dx * 13, s.y + dy * 13);
     ctx.stroke();
   }
-  ctx.restore();
-  // Smoke puffs.
   for (const s of p.smoke) {
-    const a = (s.life / s.maxLife) * 0.34;
-    ctx.fillStyle = `rgba(226,226,232,${a})`;
+    ctx.fillStyle = 'rgba(200, 200, 210, ' + (0.34 * clamp(s.life, 0, 1)).toFixed(3) + ')';
     ctx.beginPath();
-    ctx.arc(s.x, s.y, s.size, 0, 6.2832);
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
     ctx.fill();
   }
-  // Grass dust.
   for (const s of p.dust) {
-    const a = (s.life / s.maxLife) * 0.4;
-    ctx.fillStyle = `rgba(190,170,110,${a})`;
+    ctx.fillStyle = 'rgba(190, 160, 110, ' + (0.4 * clamp(s.life, 0, 1)).toFixed(3) + ')';
     ctx.beginPath();
-    ctx.arc(s.x, s.y, s.size, 0, 6.2832);
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
     ctx.fill();
   }
-  // Sparks: short bright orange streaks, drawn along their velocity.
-  ctx.save();
-  ctx.lineCap = 'round';
   for (const s of p.sparks) {
-    const a = (s.life / s.maxLife) * 0.95;
-    ctx.strokeStyle = `rgba(255,176,60,${a})`;
-    ctx.lineWidth = 2.5;
+    ctx.fillStyle = 'rgba(255, 180, 60, ' + clamp(s.life, 0, 1).toFixed(3) + ')';
     ctx.beginPath();
-    ctx.moveTo(s.x, s.y);
-    ctx.lineTo(s.x - s.vx * 0.035, s.y - s.vy * 0.035);
-    ctx.stroke();
+    ctx.arc(s.x, s.y, 2.2, 0, Math.PI * 2);
+    ctx.fill();
   }
-  ctx.restore();
-  // Confetti (screen-space pieces fall in world space around the finish).
-  for (const c of p.confetti) {
+  for (const s of p.confetti) {
     ctx.save();
-    ctx.translate(c.x, c.y);
-    ctx.rotate(c.rot);
-    ctx.fillStyle = c.color;
-    ctx.fillRect(-5, -3, 10, 6);
+    ctx.translate(s.x, s.y);
+    ctx.rotate(s.rot);
+    ctx.globalAlpha = clamp(s.life, 0, 1);
+    ctx.fillStyle = s.color;
+    ctx.fillRect(-4, -2.5, 8, 5);
     ctx.restore();
   }
+  ctx.restore();
 }

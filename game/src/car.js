@@ -1,28 +1,36 @@
-// Car physics v2: one arcade model shared by the player and the AI.
-// Velocity-vector model: forward speed, lateral slide, grip that lets the
-// tail step out when drifting, grass that drags the car down off the road.
-// v2 adds two sunset-era systems: boost pads (a ~1.2 s surge when a car
-// crosses a glowing chevron strip) and slipstream (a small top-speed bonus
-// for sitting in the car ahead's wake, shown with a DRAFT tag).
-import { clamp, wrapAngle } from './util.js';
-import { ROAD_HALF_WIDTH, nearestOnTrack, onBoostPad } from './track.js';
+import { clamp, lerp, wrapAngle } from './util.js';
+import { ROAD_HALF_WIDTH, nearestOnTrack } from './track.js';
 
 export const CAR_RADIUS = 24;
 
+const MAX_SPEED = 620;
+const ACCEL = 430;
+const BRAKE_FORCE = 780;
+const REVERSE_CAP = -170;
+const DRAG = 0.22;
+const MAX_YAW = 2.7;
+const GRIP = 7.5;
+const DRIFT_GRIP = 1.7;
+const DRIFT_MIN_SPEED = 210;
+const BOOST_SURGE = 520;
+const BOOST_TOP = 180;
+const DRAFT_TOP = 40;
+const DRAFT_RANGE = 70;
+
 export function createCar(opts) {
+  const o = opts || {};
   return {
-    name: opts.name,
-    color: opts.color,
-    accent: opts.accent || '#ffffff',
-    isPlayer: !!opts.isPlayer,
-    x: opts.x,
-    y: opts.y,
-    angle: opts.angle,
+    name: o.name || 'CAR',
+    color: o.color || '#888888',
+    accent: o.accent || '#ffffff',
+    isPlayer: !!o.isPlayer,
+    x: o.x || 0,
+    y: o.y || 0,
+    angle: o.angle || 0,
     vx: 0,
     vy: 0,
-    // Continuous distance along the track (negative = behind the start line).
-    progress: opts.progress ?? 0,
-    hint: opts.hint ?? 0,
+    progress: o.progress || 0,
+    hint: o.hint || 0,
     lateral: 0,
     offTrack: false,
     drifting: false,
@@ -30,144 +38,130 @@ export function createCar(opts) {
     speedKmh: 0,
     lap: 1,
     finished: false,
-    finishTime: Infinity,
-    lastLapTime: 0,
-    bestLap: Infinity,
+    finishTime: null,
+    lastLapTime: null,
+    bestLap: null,
     lapStart: 0,
-    lineOffset: opts.lineOffset ?? 0,
-    aiSkill: opts.aiSkill ?? 1,
-    boostT: 0, // seconds of boost pad surge left
-    drafting: false, // in another car's slipstream this frame
-    _padId: -1, // last boost pad crossed (so one crossing fires once)
+    lineOffset: o.lineOffset || 0,
+    aiSkill: o.aiSkill || 1,
+    boostT: 0,
+    drafting: false,
+    raceDist: o.raceDist || 0,
+    boostCd: 0,
+    prevProgress: o.progress || 0,
   };
 }
 
-// Slipstream: a car directly behind another car, within ~70 units and close
-// across the road, picks up a small top-speed bonus. main.js calls this once
-// per frame before physics; updateCarPhysics reads car.drafting.
-export function applySlipstream(cars) {
-  for (const car of cars) {
-    car.drafting = false;
-    if (car.finished) continue;
-    for (const other of cars) {
-      if (other === car || other.finished) continue;
-      const gap = other.progress - car.progress;
-      if (gap > 8 && gap < 70 && Math.abs(other.lateral - car.lateral) < 42) {
-        car.drafting = true;
+export function updateCarPhysics(car, input, dt, track) {
+  const cmd = input || {};
+  const throttle = clamp(cmd.throttle || 0, 0, 1);
+  const brake = clamp(cmd.brake || 0, 0, 1);
+  const steer = clamp(cmd.steer || 0, -1, 1);
+  const drift = !!cmd.drift;
+
+  const fx = Math.cos(car.angle);
+  const fy = Math.sin(car.angle);
+  const rx = -Math.sin(car.angle);
+  const ry = Math.cos(car.angle);
+
+  let forwardSpeed = car.vx * fx + car.vy * fy;
+  const lateralSpeed = car.vx * rx + car.vy * ry;
+
+  const speedFactor = clamp(Math.abs(forwardSpeed) / 240, 0, 1) * (forwardSpeed >= 0 ? 1 : -1);
+  const yaw = steer * MAX_YAW * speedFactor;
+  car.angle = wrapAngle(car.angle + yaw * dt);
+
+  const nfx = Math.cos(car.angle);
+  const nfy = Math.sin(car.angle);
+
+  if (car.boostT > 0) {
+    forwardSpeed += BOOST_SURGE * dt;
+  }
+  if (throttle > 0) {
+    forwardSpeed += ACCEL * throttle * dt;
+  }
+  if (brake > 0) {
+    if (forwardSpeed > 5) {
+      forwardSpeed -= BRAKE_FORCE * brake * dt;
+      if (forwardSpeed < 0) forwardSpeed = 0;
+    } else {
+      forwardSpeed -= ACCEL * 0.7 * brake * dt;
+      if (forwardSpeed < REVERSE_CAP) forwardSpeed = REVERSE_CAP;
+    }
+  }
+  if (car.drafting) {
+    forwardSpeed += 60 * dt;
+  }
+
+  const topSpeed = MAX_SPEED + (car.boostT > 0 ? BOOST_TOP : 0) + (car.drafting ? DRAFT_TOP : 0);
+  forwardSpeed = clamp(forwardSpeed, REVERSE_CAP, topSpeed);
+
+  let dragNow = DRAG;
+  if (car.offTrack) dragNow += 1.6;
+  forwardSpeed *= Math.exp(-dragNow * dt);
+
+  car.drifting = drift && Math.abs(forwardSpeed) > DRIFT_MIN_SPEED;
+  let grip = car.drifting ? DRIFT_GRIP : GRIP;
+  if (car.offTrack) grip *= 0.55;
+  const blend = 1 - Math.exp(-grip * dt);
+  const wantVx = nfx * forwardSpeed;
+  const wantVy = nfy * forwardSpeed;
+  car.vx = lerp(car.vx, wantVx, blend);
+  car.vy = lerp(car.vy, wantVy, blend);
+
+  car.x += car.vx * dt;
+  car.y += car.vy * dt;
+
+  const near = nearestOnTrack(track, car.x, car.y, car.hint);
+  car.progress = near.d;
+  car.lateral = near.lateral;
+  car.hint = near.index;
+  car.offTrack = Math.abs(near.lateral) > ROAD_HALF_WIDTH + 6;
+
+  if (car.boostCd > 0) car.boostCd -= dt;
+  if (car.boostT > 0) car.boostT -= dt;
+  if (car.boostCd <= 0 && track.boostPads) {
+    for (const pad of track.boostPads) {
+      let diff = Math.abs(car.progress - pad);
+      const wrapDiff = Math.min(diff, track.total - diff);
+      if (wrapDiff < 26) {
+        car.boostT = 1.1;
+        car.boostCd = 3.0;
         break;
       }
     }
   }
+
+  car.speedKmh = Math.abs(forwardSpeed) * 0.32;
+  car.steerVis = lerp(car.steerVis, steer, 1 - Math.exp(-10 * dt));
+  void lateralSpeed;
 }
 
-// input: { throttle 0..1, brake 0..1, steer -1..1, drift bool }
-// Returns { offTrack, drifting, speedKmh }.
-export function updateCarPhysics(car, input, dt, track) {
-  const fwdX = Math.cos(car.angle);
-  const fwdY = Math.sin(car.angle);
-  const rightX = -fwdY;
-  const rightY = fwdX;
-  let vf = car.vx * fwdX + car.vy * fwdY;
-  let vl = car.vx * rightX + car.vy * rightY;
-
-  // Boost pad surge: higher top speed and a shove of extra acceleration.
-  if (car.boostT > 0) car.boostT -= dt;
-  const maxSpeed = 620 * (car.drafting ? 1.06 : 1) + (car.boostT > 0 ? 160 : 0);
-  const accel = 430 + (car.boostT > 0 ? 300 : 0);
-  const brakeForce = 780;
-  if (input.throttle > 0 && vf < maxSpeed) {
-    vf += input.throttle * accel * dt * (1 - Math.max(0, vf) / (maxSpeed * 1.15));
-  }
-  if (input.brake > 0) {
-    if (vf > 12) vf -= input.brake * brakeForce * dt;
-    else vf -= input.brake * 260 * dt; // reverse
-    if (vf < -170) vf = -170;
-  }
-  // Drag and rolling resistance.
-  vf -= vf * 0.22 * dt;
-  vf -= Math.sign(vf) * 10 * dt;
-  if (Math.abs(vf) < 4 && input.throttle === 0 && input.brake === 0) vf = 0;
-
-  // Steering: yaw grows with speed up to a point, then the car pushes wide.
-  const speedFactor = clamp(Math.abs(vf) / 200, 0, 1);
-  const maxYaw = 2.7;
-  const yaw = input.steer * maxYaw * speedFactor * (vf >= 0 ? 1 : -1);
-  car.angle += yaw * dt;
-  car.steerVis += (input.steer - car.steerVis) * Math.min(1, dt * 10);
-
-  // Grip: the velocity vector is pulled toward the heading. Drifting loosens it.
-  const wantDrift = input.drift && Math.abs(vf) > 210;
-  const grip = wantDrift ? 1.7 : 7.5;
-  vl *= Math.exp(-grip * dt);
-
-  const nFwdX = Math.cos(car.angle);
-  const nFwdY = Math.sin(car.angle);
-  const nRightX = -nFwdY;
-  const nRightY = nFwdX;
-  car.vx = nFwdX * vf + nRightX * vl;
-  car.vy = nFwdY * vf + nRightY * vl;
-  car.x += car.vx * dt;
-  car.y += car.vy * dt;
-
-  // Track position: nearest sample, continuous progress, off-track check.
-  const near = nearestOnTrack(track, car.x, car.y, car.hint);
-  car.hint = near.index;
-  car.lateral = near.lateral;
-  let delta = near.along - (car._lastAlong ?? near.along);
-  if (delta > track.total / 2) delta -= track.total;
-  if (delta < -track.total / 2) delta += track.total;
-  car._lastAlong = near.along;
-  // Only trust progress while the car is near the road; a big teleport resets it.
-  if (Math.abs(delta) < 120) car.progress += delta;
-  car.offTrack = Math.abs(car.lateral) > ROAD_HALF_WIDTH - 8;
-  if (car.offTrack) {
-    car.vx *= Math.exp(-0.85 * dt);
-    car.vy *= Math.exp(-0.85 * dt);
-    if (Math.abs(vf) > 300) {
-      car.vx *= Math.exp(-0.4 * dt);
-      car.vy *= Math.exp(-0.4 * dt);
-    }
-  }
-  // Boost pad: crossing a glowing strip fires the surge once per crossing.
-  const pad = onBoostPad(track, car.progress, car.lateral);
-  if (pad && car._padId !== pad.id) {
-    car.boostT = 1.2;
-    car._padId = pad.id;
-  } else if (!pad && car._padId !== -1) {
-    car._padId = -1;
-  }
-  car.drifting = wantDrift || (Math.abs(vl) > 130 && Math.abs(vf) > 240);
-  car.speedKmh = Math.abs(vf) * 0.32;
-  return { offTrack: car.offTrack, drifting: car.drifting, speedKmh: car.speedKmh };
-}
-
-// Simple circle-vs-circle shove so cars cannot drive through each other.
 export function resolveCarCollisions(cars) {
+  const minDist = CAR_RADIUS * 2;
   for (let i = 0; i < cars.length; i++) {
     for (let j = i + 1; j < cars.length; j++) {
       const a = cars[i];
       const b = cars[j];
       const dx = b.x - a.x;
       const dy = b.y - a.y;
-      const d = Math.hypot(dx, dy);
-      const min = CAR_RADIUS * 2 - 4;
-      if (d > 0.01 && d < min) {
-        const push = (min - d) / 2;
-        const nx = dx / d;
-        const ny = dy / d;
-        a.x -= nx * push;
-        a.y -= ny * push;
-        b.x += nx * push;
-        b.y += ny * push;
-        const rel = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
-        if (rel < 0) {
-          const imp = -rel * 0.4;
-          a.vx -= nx * imp;
-          a.vy -= ny * imp;
-          b.vx += nx * imp;
-          b.vy += ny * imp;
-        }
-      }
+      const d2 = dx * dx + dy * dy;
+      if (d2 >= minDist * minDist || d2 < 0.0001) continue;
+      const d = Math.sqrt(d2);
+      const nx = dx / d;
+      const ny = dy / d;
+      const overlap = (minDist - d) / 2;
+      a.x -= nx * overlap;
+      a.y -= ny * overlap;
+      b.x += nx * overlap;
+      b.y += ny * overlap;
+      const relVx = b.vx - a.vx;
+      const relVy = b.vy - a.vy;
+      const push = (relVx * nx + relVy * ny) * 0.4;
+      a.vx += nx * push;
+      a.vy += ny * push;
+      b.vx -= nx * push;
+      b.vy -= ny * push;
     }
   }
 }

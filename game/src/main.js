@@ -1,57 +1,76 @@
-// Bootstrap + game loop v2. Serves the title screen (with a slow camera pan
-// travelling the track), the countdown, the race, and the deterministic
-// ?shot= scenes used for the entry's screenshots.
-import { buildTrack, pointAt, inCurbZone } from './track.js';
-import { createCar } from './car.js';
-import { updateCarPhysics, resolveCarCollisions, applySlipstream } from './car.js';
+import { buildTrack } from './track.js';
+import { createRace, startCountdown, updateRace, positions, playerPosition, poseShot } from './race.js';
+import { updateCarPhysics, resolveCarCollisions } from './car.js';
 import { driveAI } from './ai.js';
-import { createRace, startCountdown, updateRace, poseShot, TOTAL_LAPS } from './race.js';
 import { createInput, attachInput, pollInput, consumeEnter, consumePause } from './input.js';
 import { createAudio, ensureAudio, setEngineSound, setSkidSound, beep, fanfare } from './audio.js';
-import { createParticles, addSkid, addSmoke, addDust, addSparks, burstConfetti, updateParticles } from './particles.js';
-import { draw, createCamera } from './render.js';
+import { createParticles, addSkid, addSmoke, addDust, burstConfetti, updateParticles } from './particles.js';
+import { createCamera, draw } from './render.js';
+import { clamp, formatTime } from './util.js';
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
+
+const params = new URLSearchParams(window.location.search);
+const shot = params.get('shot');
+const demo = params.get('demo') === '1';
+
 const track = buildTrack();
-const race = createRace(track);
+let race = createRace(track);
 const input = createInput();
 attachInput(input, canvas);
-const audio = createAudio();
+let audio = null;
+try {
+  audio = createAudio();
+} catch (err) {
+  audio = null;
+}
 const particles = createParticles();
 const cam = createCamera();
 
-const params = new URLSearchParams(location.search);
-const shot = params.get('shot');
 let paused = false;
-let lastBeep = -1;
-let fanfareDone = false;
-// Attract mode (?demo=1): the race starts by itself and an autopilot drives
-// the player's car, so the game can be watched without touching the keys.
-const demo = params.get('demo') === '1';
-if (demo && !shot) {
+let lastCount = 4;
+let lastState = race.state;
+let demoFinishTimer = 0;
+
+function snapCamera() {
+  cam.snap(race.player.x, race.player.y);
+}
+
+function restartRace() {
+  race = createRace(track);
+  lastCount = 4;
+  lastState = race.state;
+  demoFinishTimer = 0;
+  snapCamera();
   startCountdown(race);
-  race.demo = true;
 }
 
 if (shot) {
   poseShot(race, shot);
+  snapCamera();
   if (shot === 'battle') {
-    // Pre-seed drift smoke, skid marks and curb sparks behind the player's car.
     const p = race.player;
-    const bx = Math.cos(p.angle);
-    const by = Math.sin(p.angle);
-    for (let i = 0; i < 14; i++) {
-      addSkid(particles, p.x - bx * (30 + i * 12), p.y - by * (30 + i * 12) + (i % 2 === 0 ? -12 : 12), p.angle);
-      addSmoke(particles, p.x - bx * (34 + i * 10), p.y - by * (34 + i * 10), -bx * 30, -by * 30);
+    const fx = Math.cos(p.angle);
+    const fy = Math.sin(p.angle);
+    for (let k = 0; k < 14; k++) {
+      const bx = p.x - fx * (24 + k * 9) + -fy * k * 1.4;
+      const by = p.y - fy * (24 + k * 9) + fx * k * 1.4;
+      addSkid(particles, bx, by, p.angle + 0.3);
     }
-    addSparks(particles, p.x - bx * 26, p.y - by * 26 + 14, 12);
-    addSparks(particles, p.x - bx * 44, p.y - by * 44 - 12, 8);
+    for (let k = 0; k < 8; k++) {
+      addSmoke(particles, p.x - fx * (18 + k * 8), p.y - fy * (18 + k * 8));
+    }
   }
   if (shot === 'finish') {
-    burstConfetti(particles, race.player.x, race.player.y, 150);
-    updateParticles(particles, 0.9);
+    burstConfetti(particles, race.player.x, race.player.y);
   }
+} else {
+  snapCamera();
+}
+
+if (demo && race.state === 'title') {
+  startCountdown(race);
 }
 
 function resize() {
@@ -62,110 +81,186 @@ window.addEventListener('resize', resize);
 resize();
 
 canvas.addEventListener('pointerdown', () => {
-  ensureAudio(audio);
-  if (race.state === 'title') startCountdown(race);
+  if (audio) {
+    try {
+      ensureAudio(audio);
+    } catch (err) {
+      /* audio unavailable */
+    }
+  }
+  if (!shot && race.state === 'title') {
+    startCountdown(race);
+  }
 });
 
 window.addEventListener('keydown', (e) => {
-  if (e.code === 'KeyR' && race.state === 'finished') {
-    const fresh = createRace(track);
-    Object.assign(race, fresh);
-    race.state = 'title';
-    particles.skids.length = 0;
-    particles.smoke.length = 0;
-    particles.confetti.length = 0;
-    particles.sparks.length = 0;
-    fanfareDone = false;
+  if ((e.code === 'KeyR' || e.key === 'r' || e.key === 'R') && !shot && race.state === 'finished') {
+    restartRace();
   }
 });
 
-let last = performance.now();
-function frame(now) {
-  const rawDt = Math.min(0.05, (now - last) / 1000);
-  last = now;
-  const time = now / 1000;
-  pollInput(input);
-  if (consumePause(input) && race.state !== 'title') paused = !paused;
+function computeDrafting() {
+  for (const car of race.cars) {
+    car.drafting = false;
+    const fx = Math.cos(car.angle);
+    const fy = Math.sin(car.angle);
+    for (const other of race.cars) {
+      if (other === car) continue;
+      const dx = other.x - car.x;
+      const dy = other.y - car.y;
+      const d = Math.hypot(dx, dy);
+      if (d < 70 && d > 4 && (dx * fx + dy * fy) / d > 0.86) {
+        car.drafting = true;
+        break;
+      }
+    }
+  }
+}
 
-  // Intro camera pan: on the title screen the camera drifts along the
-  // centerline so the player sees the whole sunset circuit before racing.
-  if (race.state === 'title' && !race.frozen) {
-    race.panD = (race.panD + rawDt * 110) % track.total;
-    race.panPoint = pointAt(track, race.panD);
+let last = performance.now();
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = clamp((now - last) / 1000, 0, 0.05);
+  last = now;
+
+  if (shot) {
+    updateParticles(particles, dt);
+    cam.follow(race.player.x, race.player.y, dt);
+    draw(ctx, canvas.width, canvas.height, { race, track, particles, input, cam, time: now / 1000, paused: false });
+    return;
   }
 
-  if (!race.frozen && !paused) {
-    const dt = Math.min(rawDt, 0.033);
-    if (consumeEnter(input) && race.state === 'title') {
-      ensureAudio(audio);
-      startCountdown(race);
-    }
-    // Countdown beeps.
-    if (race.state === 'countdown') {
-      const n = Math.ceil(race.countdownT - 0.4);
-      if (n !== lastBeep && n >= 1) {
-        lastBeep = n;
-        beep(audio, 660);
-      }
-      if (race.countdownT <= 0.4 && lastBeep !== 0) {
-        lastBeep = 0;
-        beep(audio, 990, 0.3);
-      }
-    }
-    updateRace(race, dt);
-    const racing = race.state === 'racing' || race.state === 'countdown';
-    if (racing) {
-      // Locked on the grid until GO: no car moves during the countdown.
-      const locked = race.state === 'countdown';
-      const zero = { throttle: 0, brake: 0, steer: 0, drift: false };
-      // Slipstream is recomputed every frame: sitting in a wake pays.
-      applySlipstream(race.cars);
-      const playerInput = locked ? zero
-        : race.demo ? driveAI(race.player, track, dt, race.player.progress)
-          : { throttle: input.throttle, brake: input.brake, steer: input.steer, drift: input.drift };
-      updateCarPhysics(race.player, playerInput, dt, track);
-      for (const car of race.cars) {
-        if (car.isPlayer) continue;
-        const aiInput = locked ? zero : driveAI(car, track, dt, race.player.progress);
-        updateCarPhysics(car, aiInput, dt, track);
-      }
-      resolveCarCollisions(race.cars);
-      // Particles: smoke while drifting, dust on grass, sparks on curbs.
-      const p = race.player;
-      if (p.drifting && Math.abs(p.speedKmh) > 60) {
-        const bx = Math.cos(p.angle);
-        const by = Math.sin(p.angle);
-        addSmoke(particles, p.x - bx * 24, p.y - by * 24, -bx * 40 + (Math.random() - 0.5) * 40, -by * 40 + (Math.random() - 0.5) * 40);
-        addSkid(particles, p.x - bx * 20, p.y - by * 20 + 12, p.angle);
-        addSkid(particles, p.x - bx * 20, p.y - by * 20 - 12, p.angle);
-      }
-      if (p.offTrack && Math.abs(p.speedKmh) > 40) {
-        addDust(particles, p.x, p.y, (Math.random() - 0.5) * 60, (Math.random() - 0.5) * 60);
-      }
-      for (const car of race.cars) {
-        if (inCurbZone(track, car.progress) && Math.abs(car.speedKmh) > 90 && Math.random() < 0.3) {
-          addSparks(particles, car.x, car.y, 5);
+  pollInput(input);
+
+  if (consumePause(input) && race.state !== 'title') {
+    paused = !paused;
+  }
+
+  if (!paused) {
+    if (race.state === 'title' && consumeEnter(input)) {
+      if (audio) {
+        try {
+          ensureAudio(audio);
+        } catch (err) {
+          /* audio unavailable */
         }
       }
-      updateParticles(particles, dt);
-      setEngineSound(audio, p.speedKmh, input.throttle, true);
-      setSkidSound(audio, p.drifting);
-      if (race.state === 'finished' && !fanfareDone) {
-        fanfareDone = true;
-        fanfare(audio);
-        burstConfetti(particles, p.x, p.y, 160);
-      }
-    } else {
-      setEngineSound(audio, 0, 0, false);
-      setSkidSound(audio, false);
+      startCountdown(race);
     }
+    if (race.state === 'finished' && consumeEnter(input)) {
+      restartRace();
+    }
+
+    const wasFinished = race.player.finished;
+    computeDrafting();
+
+    if (race.state === 'racing' || race.state === 'countdown' || race.state === 'finished') {
+      const player = race.player;
+      let playerCmd;
+      if (race.state === 'racing') {
+        playerCmd = demo
+          ? driveAI(player, track, dt, player.raceDist)
+          : { throttle: input.throttle, brake: input.brake, steer: input.steer, drift: input.drift };
+      } else {
+        playerCmd = { throttle: 0, brake: 0, steer: 0, drift: false };
+      }
+      updateCarPhysics(player, playerCmd, dt, track);
+      for (const car of race.cars) {
+        if (car.isPlayer) continue;
+        const cmd =
+          !car.finished && (race.state === 'racing' || race.state === 'finished')
+            ? driveAI(car, track, dt, player.raceDist)
+            : { throttle: 0, brake: 0, steer: 0, drift: false };
+        updateCarPhysics(car, cmd, dt, track);
+      }
+      resolveCarCollisions(race.cars);
+      updateRace(race, dt);
+
+      if (race.state === 'countdown') {
+        const c = Math.ceil(race.countdown);
+        if (c !== lastCount) {
+          lastCount = c;
+          if (audio && c >= 1 && c <= 3) {
+            try {
+              beep(audio, 440);
+            } catch (err) {
+              /* audio unavailable */
+            }
+          }
+        }
+      }
+      if (race.state === 'racing' && lastState === 'countdown') {
+        if (audio) {
+          try {
+            beep(audio, 880);
+          } catch (err) {
+            /* audio unavailable */
+          }
+        }
+      }
+      lastState = race.state;
+
+      if (!wasFinished && race.player.finished) {
+        if (audio) {
+          try {
+            fanfare(audio);
+          } catch (err) {
+            /* audio unavailable */
+          }
+        }
+        burstConfetti(particles, race.player.x, race.player.y);
+        demoFinishTimer = 0;
+      }
+
+      if (race.player.drifting) {
+        const fx = Math.cos(race.player.angle);
+        const fy = Math.sin(race.player.angle);
+        addSkid(particles, race.player.x - fx * 16, race.player.y - fy * 16, race.player.angle);
+        if (Math.random() < 0.6) {
+          addSmoke(particles, race.player.x - fx * 20, race.player.y - fy * 20);
+        }
+      }
+      if (race.player.offTrack && race.player.speedKmh > 100) {
+        addDust(particles, race.player.x, race.player.y);
+      }
+
+      if (audio) {
+        try {
+          setEngineSound(audio, clamp(race.player.speedKmh / 200, 0, 1), demo ? 0.7 : input.throttle);
+          setSkidSound(audio, race.player.drifting ? 0.8 : 0);
+        } catch (err) {
+          /* audio unavailable */
+        }
+      }
+
+      if (demo && race.state === 'finished') {
+        demoFinishTimer += dt;
+        if (demoFinishTimer > 5) {
+          restartRace();
+        }
+      }
+    }
+
+    updateParticles(particles, dt);
+    cam.follow(race.player.x, race.player.y, dt);
   }
-  draw(ctx, canvas.width, canvas.height, { race, track, particles, input, cam, time, paused });
+
+  draw(ctx, canvas.width, canvas.height, { race, track, particles, input, cam, time: now / 1000, paused });
+
   if (demo) {
-    // Expose the live state in the title so a headless run can verify the race.
-    const p = race.player;
-    document.title = `demo state=${race.state} lap=${p.lap} progress=${Math.round(p.progress)} pos=${race.cars.slice().sort((a, b) => b.progress - a.progress).indexOf(p) + 1} time=${race.raceTime.toFixed(1)} speed=${Math.round(p.speedKmh)}`;
+    document.title =
+      'Ember Circuit — P' +
+      playerPosition(race) +
+      ' · LAP ' +
+      Math.min(race.player.lap, 3) +
+      '/3 · ' +
+      formatTime(race.raceTime * 1000) +
+      ' · ' +
+      Math.round(race.player.speedKmh) +
+      ' km/h';
   }
-  requestAnimationFrame(frame);
+  void positions;
 }
+
 requestAnimationFrame(frame);
