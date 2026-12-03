@@ -1,4 +1,4 @@
-import { cp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { buildDossier, DossierError } from './vendor/makefun-game.ts';
@@ -27,8 +27,12 @@ function refusalReport(err) {
   return lines.join('\n');
 }
 
-await rm(outDir, { recursive: true, force: true });
 await mkdir(outDir, { recursive: true });
+// Clear only the entries inside the output dir, never the dir itself:
+// in the grader /output is a mount point the program may not remove.
+for (const entry of await readdir(outDir)) {
+  await rm(join(outDir, entry), { recursive: true, force: true });
+}
 await cp(join(root, 'game'), join(outDir, 'game'), { recursive: true });
 await cp(join(root, 'screenshots'), join(outDir, 'screenshots'), { recursive: true });
 
